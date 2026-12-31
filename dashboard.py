@@ -5,6 +5,8 @@ import datetime
 import gzip
 import json
 import sqlite3
+import os
+import shutil
 import tempfile
 from pathlib import Path
 import threading
@@ -70,18 +72,17 @@ def events(db, filters, before=None, bounds=None):
     return db.execute(sql + " ORDER BY e.ts DESC,e.rowid DESC", params)
 
 
-def export(path, filters, bounds=None):
-    path = Path(path)
-    if path.resolve() in [DB, Path(str(DB)+"-wal"), Path(str(DB)+"-shm")]:
-        raise ValueError("Choose a different destination from the live database.")
-    if bounds is None:
-        now = time.time()
-        bounds = (now-filters[2], now)
+def export(folder, filters, bounds):
+    """Publish a completed archive under a fresh, app-generated name."""
+    folder = Path(folder)
+    stamps = [datetime.datetime.fromtimestamp(x).strftime("%Y%m%d-%H%M")
+              for x in (bounds[0], bounds[1]-60)]
+    stem = f"router-logger-{stamps[0]}_to_{stamps[1]}"
     counts = [0, 0]
     # A single SQLite snapshot keeps event and probe reads consistent.
     with closing(reader()) as db:
         db.execute("BEGIN")
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
             scratch = Path(tmp.name)
         try:
             with gzip.open(scratch, "wt", encoding="utf8") as out:
@@ -94,10 +95,33 @@ def export(path, filters, bounds=None):
                         "SELECT * FROM probes WHERE ts>=? AND ts<? ORDER BY ts,target", bounds):
                     out.write(json.dumps(dict(timestamp=ts, target=target, ms=ms)) + "\n")
                     counts[1] += 1
-            scratch.replace(path)
+            # Claim the name exclusively, including when two exports race.
+            number = 1
+            while True:
+                suffix = "" if number == 1 else f"-{number}"
+                path = folder / f"{stem}{suffix}.jsonl.gz"
+                try:
+                    os.link(scratch, path)
+                except FileExistsError:
+                    number += 1
+                    continue
+                except OSError:
+                    # Some removable drives do not support hard links.
+                    try:
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    except FileExistsError:
+                        number += 1
+                        continue
+                    try:
+                        with os.fdopen(fd, "wb") as dest, scratch.open("rb") as src:
+                            shutil.copyfileobj(src, dest)
+                    except OSError:
+                        path.unlink(missing_ok=True)
+                        raise
+                break
         finally:
             scratch.unlink(missing_ok=True)
-    return tuple(counts)
+    return path, tuple(counts)
 
 
 def folder_uri(path):
@@ -486,7 +510,7 @@ class Dashboard(Gtk.ApplicationWindow):
     def save(self, button):
         filters = self.filters()
         dialog = Gtk.Dialog(title="Export logs", transient_for=self, modal=True)
-        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Choose file…", Gtk.ResponseType.OK)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Choose folder…", Gtk.ResponseType.OK)
         box = dialog.get_content_area()
         box.set_border_width(16)
         box.set_spacing(10)
@@ -517,23 +541,19 @@ class Dashboard(Gtk.ApplicationWindow):
             dialog.destroy()
             return
         dialog.destroy()
-        chooser = Gtk.FileChooserDialog(title="Save compressed logs", transient_for=self,
-                                        action=Gtk.FileChooserAction.SAVE)
+        chooser = Gtk.FileChooserDialog(title="Choose export folder", transient_for=self,
+                                        action=Gtk.FileChooserAction.SELECT_FOLDER)
         chooser.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Export", Gtk.ResponseType.OK)
-        stamps = [datetime.datetime.fromtimestamp(x).strftime("%Y%m%d-%H%M")
-                  for x in (bounds[0], bounds[1]-60)]
-        chooser.set_current_name(f"router-logger-{stamps[0]}_to_{stamps[1]}.jsonl.gz")
-        chooser.set_do_overwrite_confirmation(True)
-        path = chooser.get_filename() if chooser.run() == Gtk.ResponseType.OK else None
+        folder = chooser.get_filename() if chooser.run() == Gtk.ResponseType.OK else None
         chooser.destroy()
-        if not path:
+        if not folder:
             return
         button.set_sensitive(False)
         button.set_label("Exporting…")
         app = self.get_application()
         app.hold()
 
-        def done(counts, failure):
+        def done(path, counts, failure):
             try:
                 if not self.get_visible():
                     return
@@ -558,11 +578,11 @@ class Dashboard(Gtk.ApplicationWindow):
 
         def worker():
             try:
-                counts = export(path, filters, bounds)
+                path, counts = export(folder, filters, bounds)
             except Exception as exc:
-                GLib.idle_add(done, None, str(exc))
+                GLib.idle_add(done, None, None, str(exc))
             else:
-                GLib.idle_add(done, counts, "")
+                GLib.idle_add(done, path, counts, "")
         threading.Thread(target=worker, daemon=True).start()
 
     def report(self, result):

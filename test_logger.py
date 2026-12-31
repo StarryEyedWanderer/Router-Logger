@@ -51,8 +51,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(rows),3)
         self.assertEqual(len(list(ui.events(self.db, filters, (rows[0][1],rows[0][0])))),2)
         with patch.object(ui,"DB",self.path):
-            path = self.path.with_suffix(".gz")
-            ui.export(path,filters)
+            now = time.time()
+            path, _ = ui.export(self.path.parent,filters,(now-3600,now))
             with gzip.open(path) as report:
                 self.assertEqual(len([json.loads(line) for line in report]),3)
 
@@ -84,14 +84,17 @@ class Tests(unittest.TestCase):
         path.parent.mkdir()
         self.assertTrue(ui.folder_uri(path).endswith("folder%20%231"))
         with patch.object(ui,"DB",self.path):
-            self.assertEqual(ui.export(path,("hit","Warning",1,False),(a,b)), (2,2))
+            folder = path.parent
+            path, counts = ui.export(folder,("hit","Warning",1,False),(a,b))
+            self.assertEqual(counts,(2,2))
+            self.assertEqual(path.name, "router-logger-20261231-2359_to_20270101-0000.jsonl.gz")
             with gzip.open(path) as f:
                 rows = [json.loads(line) for line in f]
             self.assertEqual([row["timestamp"] for row in rows],[b-0.001,a,a,b-1])
             self.assertEqual(rows[0]["sender"],"192.0.2.1")
             saved = path.read_bytes()
             with patch("dashboard.json.dumps",side_effect=OSError("full")), self.assertRaises(OSError):
-                ui.export(path,("","",1,False),(a,b))
+                ui.export(folder,("","",1,False),(a,b))
             self.assertEqual(path.read_bytes(),saved)
             self.assertEqual(list(path.parent.iterdir()),[path])
 
@@ -137,3 +140,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT kind,occurrences FROM history ORDER BY id").fetchall(),
                          [("Incident",2),("Incident",1),("Link",1),("Configuration",1)])
         self.assertEqual(db.execute("SELECT name FROM identities").fetchone(),("Printer",))
+
+    def test_repeat_export_never_replaces_documents(self):
+        folder = self.path.parent
+        pdf = folder / "document.pdf"
+        pdf.write_bytes(b"%PDF-1.7")
+        args = (("", "", 60, False), ui.minute_range("2026-12-31 08:33","2026-12-31 08:33"))
+        with patch.object(ui, "DB", self.path):
+            with self.assertRaises(NotADirectoryError):
+                ui.export(pdf, *args)
+            first, _ = ui.export(folder, *args)
+            first.write_bytes(b"earlier export")
+            second, _ = ui.export(folder, *args)
+            with patch("dashboard.os.link",side_effect=OSError("unsupported")):
+                third, _ = ui.export(folder, *args)
+                self.assertTrue(third.name.endswith("-3.jsonl.gz"))
+                with gzip.open(third) as f:
+                    self.assertEqual(f.read(), b"")
+            self.assertTrue(second.name.endswith("-2.jsonl.gz"))
+            self.assertEqual(first.read_bytes(), b"earlier export")
+            self.assertEqual(pdf.read_bytes(), b"%PDF-1.7")
+            with gzip.open(second) as f:
+                self.assertEqual(f.read(), b"")
