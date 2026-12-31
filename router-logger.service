@@ -1,0 +1,21 @@
+[Unit]
+Description=Router Logger syslog and connectivity collector
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+User=@USER@
+StateDirectory=router-logger
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/router-logger.conf
+ExecStart=/usr/bin/python3 -B /opt/router-logger/collector.py $OPTIONS
+Restart=always
+RestartSec=5
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Router Logger
+Comment=Search router events and inspect network connectivity
+Icon=io.github.StarryEyedWanderer.RouterLogger
+Exec=/usr/bin/python3 -B /opt/router-logger/dashboard.py
+Terminal=false
+Categories=Network;Monitor;
+Keywords=Syslog;WiFi;Network;Router;Latency;
