@@ -5,13 +5,15 @@ import datetime
 import gzip
 import json
 import sqlite3
+import tempfile
+from pathlib import Path
 import threading
 import time
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib, GdkPixbuf
-from collector import DB, KEEP, LABELS, LEVELS
+from gi.repository import Gtk, GLib, GdkPixbuf, Gio
+from collector import DB, KEEP, LABELS, LEVELS, MAC, log_entry
 
 
 def clock(ts):
@@ -22,32 +24,84 @@ def reader():
     return sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=3)
 
 
-def events(db, filters, before=None):
+MINUTE = "%Y-%m-%d %H:%M"
+
+
+def local_minute(value):
+    value = value.strip()
+    try:
+        local = datetime.datetime.strptime(value, MINUTE)
+        choices = {local.replace(fold=f).timestamp() for f in (0, 1)}
+        valid = sorted(ts for ts in choices if datetime.datetime.fromtimestamp(ts) == local)
+    except (ValueError, OverflowError, OSError):
+        raise ValueError("Enter a valid local date and time as YYYY-MM-DD HH:MM.") from None
+    if not valid:
+        raise ValueError("That minute does not exist in your local time zone.")
+    return valid
+
+
+def minute_range(start, end):
+    first, last = local_minute(start), local_minute(end)
+    if last[-1] < first[0] or datetime.datetime.fromtimestamp(last[-1]) < datetime.datetime.fromtimestamp(first[0]):
+        raise ValueError("The ending minute must be at or after the starting minute.")
+    return first[0], last[-1] + 60
+
+
+def events(db, filters, before=None, bounds=None):
     text, level, period, monitor = filters
-    sql = "SELECT rowid,ts,level,source,device,message FROM events WHERE ts >= ?"
-    params = [time.time() - period]
+    sql = ("SELECT e.rowid,e.ts,e.level,e.source,e.device,e.message,e.sender,i.name "
+           "FROM events e LEFT JOIN identities i ON e.device=i.mac WHERE e.ts >= ?")
+    params = [bounds[0] if bounds else time.time() - period]
+    if bounds:
+        sql += " AND e.ts < ?"
+        params.append(bounds[1])
     if text:
-        sql += " AND instr(lower(message),lower(?))"
-        params.append(text)
+        sql += (" AND (instr(lower(message),lower(?)) OR instr(sender,?) "
+                "OR instr(lower(i.name),lower(?)))")
+        params.extend([text]*3)
     if level:
         sql += " AND level=?"
         params.append(level)
     if monitor:
-        sql += " AND source='monitor'"
+        sql += " AND source='monitor' AND sender=''"
     if before:
-        sql += " AND (ts,rowid)<(?,?)"
+        sql += " AND (e.ts,e.rowid)<(?,?)"
         params.extend(before)
-    return db.execute(sql + " ORDER BY ts DESC,rowid DESC", params)
+    return db.execute(sql + " ORDER BY e.ts DESC,e.rowid DESC", params)
 
 
-def export(path, filters):
-    with closing(reader()) as db, gzip.open(path, "wt", encoding="utf8") as out:
-        for _, ts, level, source, device, msg in events(db, filters):
-            out.write(json.dumps(dict(timestamp=ts, level=level, source=source,
-                                      device=device, message=msg)) + "\n")
-        for ts, target, ms in db.execute("SELECT * FROM probes WHERE ts>=?",
-                                         (time.time()-filters[2],)):
-            out.write(json.dumps(dict(timestamp=ts, target=target, ms=ms)) + "\n")
+def export(path, filters, bounds=None):
+    path = Path(path)
+    if path.resolve() in [DB, Path(str(DB)+"-wal"), Path(str(DB)+"-shm")]:
+        raise ValueError("Choose a different destination from the live database.")
+    if bounds is None:
+        now = time.time()
+        bounds = (now-filters[2], now)
+    counts = [0, 0]
+    # A single SQLite snapshot keeps event and probe reads consistent.
+    with closing(reader()) as db:
+        db.execute("BEGIN")
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            scratch = Path(tmp.name)
+        try:
+            with gzip.open(scratch, "wt", encoding="utf8") as out:
+                for _, ts, level, source, device, msg, sender, name in events(db, filters, bounds=bounds):
+                    out.write(json.dumps(dict(timestamp=ts, level=level, source=source,
+                                              device=device, message=msg, sender=sender,
+                                              identity=name)) + "\n")
+                    counts[0] += 1
+                for ts, target, ms in db.execute(
+                        "SELECT * FROM probes WHERE ts>=? AND ts<? ORDER BY ts,target", bounds):
+                    out.write(json.dumps(dict(timestamp=ts, target=target, ms=ms)) + "\n")
+                    counts[1] += 1
+            scratch.replace(path)
+        finally:
+            scratch.unlink(missing_ok=True)
+    return tuple(counts)
+
+
+def folder_uri(path):
+    return Path(path).absolute().parent.as_uri()
 
 
 def select(items, selected=0):
@@ -77,6 +131,9 @@ class Dashboard(Gtk.ApplicationWindow):
         devices = Gtk.Button(label="Devices")
         devices.connect("clicked", self.devices)
         header.pack_end(devices)
+        history = Gtk.Button(label="History")
+        history.connect("clicked", self.history)
+        header.pack_end(history)
         self.status = Gtk.Label()
         header.pack_start(self.status)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
@@ -87,7 +144,7 @@ class Dashboard(Gtk.ApplicationWindow):
         box.pack_start(self.plot, False, False, 0)
         toolbar = Gtk.Box(spacing=8)
         box.pack_start(toolbar, False, False, 0)
-        self.search = Gtk.SearchEntry(placeholder_text="Search logs or a device MAC")
+        self.search = Gtk.SearchEntry(placeholder_text="Search message, sender, MAC or name")
         self.level = select(["All levels", *LEVELS, "Unknown"])
         self.period = select(["Past hour", "24 hours", "7 days", "30 days"], 1)
         self.only = Gtk.ToggleButton(label="Connectivity only")
@@ -95,16 +152,16 @@ class Dashboard(Gtk.ApplicationWindow):
                                (self.period,"changed"), (self.only,"toggled")]:
             toolbar.pack_start(widget, widget is self.search, True, 0)
             widget.connect(signal, self.reset)
-        self.model = Gtk.ListStore(*([str]*5))
+        self.model = Gtk.ListStore(*([str]*6))
         tree = Gtk.TreeView(model=self.model, enable_search=False)
         for index, (title, width) in enumerate(zip(
-                ["Local time","Level","Source","Device","Message"], [150,88,115,165,300])):
+                ["Local time","Level","Sender","Source","Device","Message"], [132,80,120,105,165,280])):
             cell = Gtk.CellRendererText(ellipsize=3, ypad=6)
             column = Gtk.TreeViewColumn(title, cell, text=index)
             column.set_resizable(True)
             column.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
             column.set_fixed_width(width)
-            column.set_expand(index == 4)
+            column.set_expand(index == 5)
             tree.append_column(column)
         scroll = Gtk.ScrolledWindow()
         scroll.add(tree)
@@ -138,7 +195,7 @@ class Dashboard(Gtk.ApplicationWindow):
     def details(self, selection):
         model, row = selection.get_selected()
         if row is not None:
-            self.detail.set_text(model[row][4][:2000])
+            self.detail.set_text(model[row][5][:2000])
 
     def pause_changed(self, *_):
         if not self.pause.get_active():
@@ -192,8 +249,8 @@ class Dashboard(Gtk.ApplicationWindow):
         self.samples = samples
         self.plot.set_from_pixbuf(self.timeline())
         self.model.clear()
-        for _, ts, level, source, device, msg in rows[:200]:
-            self.model.append([clock(ts),level,source,device,msg])
+        for _, ts, level, source, device, msg, sender, name in rows[:200]:
+            self.model.append([clock(ts),level,sender or "—",source,name or device,msg])
         self.last_row = (rows[199][1], rows[199][0]) if len(rows)>200 else None
         self.older.set_sensitive(bool(self.last_row))
         self.newer.set_sensitive(bool(self.pages))
@@ -238,6 +295,106 @@ class Dashboard(Gtk.ApplicationWindow):
         loader.close()
         return loader.get_pixbuf()
 
+    def edit_identity(self, mac="", name=""):
+        dialog = Gtk.Dialog(title="Confirm device", transient_for=self, modal=True)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Confirm", Gtk.ResponseType.OK)
+        box = dialog.get_content_area()
+        box.set_border_width(16)
+        box.set_spacing(8)
+        box.add(Gtk.Label(label="Give each interface of the same device the same name."))
+        address = Gtk.Entry(text=mac, placeholder_text="MAC address (AA:BB:CC:DD:EE:FF)")
+        address.set_editable(not mac)
+        label = Gtk.Entry(text=name, placeholder_text="Device name", max_length=80)
+        box.add(address)
+        box.add(label)
+        error = Gtk.Label()
+        box.add(error)
+        dialog.show_all()
+        while dialog.run() == Gtk.ResponseType.OK:
+            key = address.get_text().strip().replace("-", ":").upper()
+            value = label.get_text().strip()
+            if not MAC.fullmatch(key) or not value:
+                error.set_text("Enter a valid MAC address and name.")
+                continue
+            try:
+                with closing(sqlite3.connect(DB)) as db, db:
+                    if mac:
+                        db.execute("INSERT OR REPLACE INTO identities VALUES (?,?)", (key,value))
+                    else:
+                        db.execute("INSERT INTO identities VALUES (?,?)", (key,value))
+                break
+            except sqlite3.IntegrityError:
+                error.set_text("Already confirmed. Select that address to rename it.")
+            except sqlite3.Error as exc:
+                error.set_text(str(exc))
+        dialog.destroy()
+
+    def history(self, *_):
+        dialog = Gtk.Dialog(title="History", transient_for=self, modal=True)
+        dialog.add_buttons("Add entry…", 1, "Newer", 2, "Older", 3, "Close", Gtk.ResponseType.CLOSE)
+        box = dialog.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(8)
+        box.add(Gtk.Label(label="Incidents and configuration changes are kept indefinitely.", xalign=0))
+        model = Gtk.ListStore(str, str, str, str)
+        tree = Gtk.TreeView(model=model)
+        for i, title in enumerate(["Local time", "Type", "Count", "Summary"]):
+            cell = Gtk.CellRendererText(ypad=5)
+            if i == 3:
+                cell.set_property("wrap-width", 440)
+                cell.set_property("wrap-mode", 2)
+            tree.append_column(Gtk.TreeViewColumn(title, cell, text=i))
+        scroll = Gtk.ScrolledWindow(min_content_width=820, min_content_height=380)
+        scroll.add(tree)
+        box.pack_start(scroll, True, True, 0)
+        dialog.show_all()
+        page = 0
+        while True:
+            try:
+                with closing(reader()) as db:
+                    rows = db.execute("SELECT ts,kind,occurrences,summary,last FROM history "
+                                      "ORDER BY id DESC LIMIT 101 OFFSET ?", (page*100,)).fetchall()
+            except sqlite3.Error as exc:
+                self.report(str(exc))
+                break
+            model.clear()
+            for ts, kind, count, summary, last in rows[:100]:
+                stamp = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+                if count > 1:
+                    summary += " · last " + clock(last)
+                model.append([stamp, kind, str(count), summary])
+            dialog.set_response_sensitive(2, page > 0)
+            dialog.set_response_sensitive(3, len(rows)>100)
+            action = dialog.run()
+            if action in (2,3):
+                page += 1 if action == 3 else -1
+            elif action == 1:
+                edit = Gtk.Dialog(title="Add history entry", transient_for=dialog, modal=True)
+                edit.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
+                content = edit.get_content_area()
+                content.set_border_width(12)
+                content.set_spacing(8)
+                kind = select(["Configuration", "Incident", "Recovery"])
+                entry = Gtk.Entry(placeholder_text="What changed? Leave out passwords.", width_chars=48,
+                                  max_length=500)
+                content.add(kind)
+                content.add(entry)
+                edit.set_response_sensitive(Gtk.ResponseType.OK, False)
+                entry.connect("changed", lambda e: edit.set_response_sensitive(
+                    Gtk.ResponseType.OK, bool(e.get_text().strip())))
+                edit.show_all()
+                if edit.run() == Gtk.ResponseType.OK:
+                    try:
+                        with closing(sqlite3.connect(DB)) as db, db:
+                            log_entry(db, time.time(), kind.get_active_text(), entry.get_text().strip())
+                        page = 0
+                    except sqlite3.Error as exc:
+                        self.report(str(exc))
+                edit.destroy()
+            else:
+                break
+        dialog.destroy()
+
     def devices(self, button):
         button.set_sensitive(False)
         button.set_label("Reading…")
@@ -246,58 +403,167 @@ class Dashboard(Gtk.ApplicationWindow):
         def show(rows, error):
             button.set_label("Devices")
             button.set_sensitive(True)
-            if not rows:
-                self.report(error or "No MAC addresses logged during this period.")
+            if error:
+                self.report(error)
                 return
-            dialog = Gtk.Dialog(title="Devices mentioned in logs", transient_for=self)
-            dialog.add_buttons("Close", Gtk.ResponseType.CANCEL, "View events", Gtk.ResponseType.OK)
-            model = Gtk.ListStore(str, str, int)
-            for device, last, count in rows:
-                model.append([device, clock(last), count])
+            dialog = Gtk.Dialog(title="Devices", transient_for=self, modal=True)
+            dialog.add_buttons("Add MAC…", 1, "Confirm or rename…", 2, "Remove identity…", 3,
+                               "View events", 4, "Close", Gtk.ResponseType.CLOSE)
+            model = Gtk.ListStore(str, str, str, int)
+            for device, last, count, name in rows:
+                model.append([device, name or "", clock(last), count])
             view = Gtk.TreeView(model=model)
-            for i, name in enumerate(["MAC address", "Last mention", "Events"]):
-                view.append_column(Gtk.TreeViewColumn(name, Gtk.CellRendererText(), text=i))
-            scroll = Gtk.ScrolledWindow(min_content_width=480, min_content_height=300)
+            for i, name in enumerate(["MAC address", "Confirmed name", "Last mention", "Events"]):
+                view.append_column(Gtk.TreeViewColumn(name, Gtk.CellRendererText(ypad=4), text=i))
+            scroll = Gtk.ScrolledWindow(min_content_width=670, min_content_height=300)
             scroll.add(view)
-            dialog.get_content_area().add(scroll)
+            box = dialog.get_content_area()
+            box.set_border_width(12)
+            box.add(Gtk.Label(label="Confirmed names stay until removed. Counts use the selected period.",
+                              xalign=0, margin_bottom=10))
+            box.pack_start(scroll, True, True, 0)
+            selection = view.get_selection()
+
+            def changed(sel):
+                _, row = sel.get_selected()
+                for action in (2, 3, 4):
+                    dialog.set_response_sensitive(action, row is not None and
+                                                  (action != 3 or bool(model[row][1])))
+            selection.connect("changed", changed)
+            changed(selection)
             dialog.show_all()
-            if dialog.run() == Gtk.ResponseType.OK:
-                _, row = view.get_selection().get_selected()
-                if row is not None:
-                    self.only.set_active(False)
-                    self.level.set_active(0)
-                    self.search.set_text(model[row][0])
-                    self.reset()
+            action = dialog.run()
+            _, row = selection.get_selected()
+            if row is not None:
+                mac, name = model[row][0], model[row][1]
             dialog.destroy()
+            if action == 1:
+                self.edit_identity()
+            elif row is None:
+                return
+            elif action == 2:
+                self.edit_identity(mac, name)
+            elif action == 3:
+                ask = Gtk.MessageDialog(transient_for=self, text=f"Remove {name} for {mac}?")
+                ask.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Remove", Gtk.ResponseType.OK)
+                remove = ask.run() == Gtk.ResponseType.OK
+                ask.destroy()
+                if remove:
+                    try:
+                        with closing(sqlite3.connect(DB)) as db, db:
+                            db.execute("DELETE FROM identities WHERE mac=?", (mac,))
+                    except sqlite3.Error as exc:
+                        self.report(str(exc))
+            elif action == 4:
+                self.only.set_active(False)
+                self.level.set_active(0)
+                self.search.set_text(mac)
+                self.reset()
+                return
+            else:
+                return
+            self.reset()
+            self.devices(button)
 
         def worker():
             try:
                 with closing(reader()) as db:
-                    rows = db.execute("SELECT device,max(ts),count(*) FROM events "
-                                      "WHERE ts>=? AND device!='' GROUP BY device ORDER BY 2 DESC",
-                                      (time.time()-period,)).fetchall()
+                    rows = db.execute("""
+                        WITH recent AS (
+                            SELECT device,max(ts) AS last,count(*) AS n FROM events
+                            WHERE ts>=? AND device!='' GROUP BY device
+                        )
+                        SELECT device,last,n,name FROM recent LEFT JOIN identities ON device=mac
+                        UNION ALL
+                        SELECT mac,NULL,0,name FROM identities WHERE mac NOT IN
+                            (SELECT device FROM recent) ORDER BY 2 DESC
+                    """, (time.time()-period,)).fetchall()
                 GLib.idle_add(show, rows, "")
             except sqlite3.Error as exc:
                 GLib.idle_add(show, [], str(exc))
         threading.Thread(target=worker, daemon=True).start()
 
-    def save(self, *_):
-        dialog = Gtk.FileChooserDialog(title="Export filtered events and all probes in time range",
-                                       transient_for=self, action=Gtk.FileChooserAction.SAVE)
-        dialog.add_buttons("Cancel",Gtk.ResponseType.CANCEL,"Export",Gtk.ResponseType.OK)
-        dialog.set_current_name("router-logger.jsonl.gz")
-        dialog.set_do_overwrite_confirmation(True)
-        if dialog.run() == Gtk.ResponseType.OK:
-            path, filters = dialog.get_filename(), self.filters()
-            def worker():
-                try:
-                    export(path, filters)
-                    result = "Export saved to " + path
-                except (OSError, sqlite3.Error) as exc:
-                    result = str(exc)
-                GLib.idle_add(self.report, result)
-            threading.Thread(target=worker, daemon=True).start()
+    def save(self, button):
+        filters = self.filters()
+        dialog = Gtk.Dialog(title="Export logs", transient_for=self, modal=True)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Choose file…", Gtk.ResponseType.OK)
+        box = dialog.get_content_area()
+        box.set_border_width(16)
+        box.set_spacing(10)
+        box.add(Gtk.Label(label="Local time  ·  YYYY-MM-DD HH:MM  ·  Both minutes included", xalign=0))
+        fields = []
+        now = time.time()
+        for label, ts in [("From", now-filters[2]), ("Through", now)]:
+            row = Gtk.Box(spacing=12)
+            row.add(Gtk.Label(label=label, width_chars=9, xalign=0))
+            entry = Gtk.Entry(text=datetime.datetime.fromtimestamp(ts).strftime(MINUTE))
+            entry.set_activates_default(True)
+            row.pack_start(entry, True, True, 0)
+            fields.append(entry)
+            box.add(row)
+        box.add(Gtk.Label(label="Includes filtered events and all connectivity checks in this range.\n"
+                          "Only stored samples are available (30-day retention).", xalign=0))
+        error = Gtk.Label(xalign=0, wrap=True)
+        box.add(error)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        dialog.show_all()
+        while dialog.run() == Gtk.ResponseType.OK:
+            try:
+                bounds = minute_range(*(entry.get_text() for entry in fields))
+                break
+            except ValueError as exc:
+                error.set_text(str(exc))
+        else:
+            dialog.destroy()
+            return
         dialog.destroy()
+        chooser = Gtk.FileChooserDialog(title="Save compressed logs", transient_for=self,
+                                        action=Gtk.FileChooserAction.SAVE)
+        chooser.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Export", Gtk.ResponseType.OK)
+        stamps = [datetime.datetime.fromtimestamp(x).strftime("%Y%m%d-%H%M")
+                  for x in (bounds[0], bounds[1]-60)]
+        chooser.set_current_name(f"router-logger-{stamps[0]}_to_{stamps[1]}.jsonl.gz")
+        chooser.set_do_overwrite_confirmation(True)
+        path = chooser.get_filename() if chooser.run() == Gtk.ResponseType.OK else None
+        chooser.destroy()
+        if not path:
+            return
+        button.set_sensitive(False)
+        button.set_label("Exporting…")
+        app = self.get_application()
+        app.hold()
+
+        def done(counts, failure):
+            try:
+                if not self.get_visible():
+                    return
+                button.set_label("Export…")
+                button.set_sensitive(True)
+                if failure:
+                    self.report("Export failed — " + failure)
+                    return
+                message = Gtk.MessageDialog(transient_for=self, text="Export saved")
+                message.format_secondary_text(f"{counts[0]:,} events · {counts[1]:,} checks\n{path}")
+                message.add_buttons("Open containing folder", Gtk.ResponseType.ACCEPT,
+                                    "Close", Gtk.ResponseType.CLOSE)
+                response = message.run()
+                message.destroy()
+                if response == Gtk.ResponseType.ACCEPT:
+                    try:
+                        Gio.AppInfo.launch_default_for_uri(folder_uri(path), None)
+                    except GLib.Error as exc:
+                        self.report(f"Could not open the folder — {exc}\n{path}")
+            finally:
+                app.release()
+
+        def worker():
+            try:
+                counts = export(path, filters, bounds)
+            except Exception as exc:
+                GLib.idle_add(done, None, str(exc))
+            else:
+                GLib.idle_add(done, counts, "")
+        threading.Thread(target=worker, daemon=True).start()
 
     def report(self, result):
         dialog = Gtk.MessageDialog(transient_for=self, text=result, buttons=Gtk.ButtonsType.OK)

@@ -22,15 +22,15 @@ class Tests(unittest.TestCase):
     def test_udp(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.bind(("127.0.0.1", 0))
-            for addr, data in [("127.0.0.2", b"ignore"),
+            for addr, data in [("127.0.0.2", b"ignore"), ("127.0.0.3", b"<14>lpr: ready"),
                                ("127.0.0.1", b"<13>Jan  1 10:11:12 ap wifi: 02:00:00:00:00:01 hello")]:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
                     sender.bind((addr, 0))
                     sender.sendto(data, sock.getsockname())
             deadline = time.monotonic()+1.5
-            c.collect(self.db, sock, "127.0.0.1", [], lambda: time.monotonic()>deadline)
+            c.collect(self.db, sock, "127.0.0.1", [], lambda: time.monotonic()>deadline, extra=["127.0.0.3"])
         self.assertEqual(self.db.execute("SELECT level,source,device FROM events").fetchall(),
-                         [("Notice","wifi","02:00:00:00:00:01")])
+                         [("Info","lpr",""),("Notice","wifi","02:00:00:00:00:01")])
 
     def test_transition(self):
         mon = c.Monitor()
@@ -44,7 +44,7 @@ class Tests(unittest.TestCase):
 
     def test_search_export(self):
         with self.db:
-            self.db.executemany("INSERT INTO events VALUES (?,?,?,?,?)",
+            self.db.executemany("INSERT INTO events(ts,level,source,device,message) VALUES (?,?,?,?,?)",
                                 [c.parse(b"<12>test: Hi", time.time()) for _ in range(3)])
         filters = ("hi","Warning",3600,False)
         rows = ui.events(self.db, filters).fetchall()
@@ -65,3 +65,75 @@ class Tests(unittest.TestCase):
             self.assertIsNone(c.probe("127.0.0.1"))
             run.return_value.returncode = 2
             self.assertEqual(c.probe("127.0.0.1"),-1)
+
+    def test_minute_export(self):
+        a, b = ui.minute_range("2026-12-31 23:59", "2027-01-01 00:00")
+        self.assertEqual(b-a, 120)
+        self.assertEqual(ui.minute_range("2026-12-31 23:59", "2026-12-31 23:59"), (a,a+60))
+        with self.assertRaises(ValueError):
+            ui.minute_range("2027-01-01 00:00", "2026-12-31 23:59")
+        with self.assertRaises(ValueError):
+            ui.local_minute("2026-02-30 12:59")
+        with self.db:
+            for ts in (a-1,a,b-1,b):
+                self.db.execute("INSERT INTO probes VALUES (?,?,?)", (ts,"Router",None))
+            c.record_batch(self.db, [(*c.parse(b"<12>test: Hit", ts),"192.0.2.1")
+                                     for ts in (a-0.01,a,b-0.001,b)])
+            c.record_batch(self.db, [(*c.parse(b"<12>test: Other", a),"192.0.2.1")])
+        path = self.path.parent/"folder #1"/"range.gz"
+        path.parent.mkdir()
+        self.assertTrue(ui.folder_uri(path).endswith("folder%20%231"))
+        with patch.object(ui,"DB",self.path):
+            self.assertEqual(ui.export(path,("hit","Warning",1,False),(a,b)), (2,2))
+            with gzip.open(path) as f:
+                rows = [json.loads(line) for line in f]
+            self.assertEqual([row["timestamp"] for row in rows],[b-0.001,a,a,b-1])
+            self.assertEqual(rows[0]["sender"],"192.0.2.1")
+            saved = path.read_bytes()
+            with patch("dashboard.json.dumps",side_effect=OSError("full")), self.assertRaises(OSError):
+                ui.export(path,("","",1,False),(a,b))
+            self.assertEqual(path.read_bytes(),saved)
+            self.assertEqual(list(path.parent.iterdir()),[path])
+
+    def test_dst(self):
+        import os
+        try:
+            with patch.dict(os.environ, TZ="America/New_York"):
+                time.tzset()
+                with self.assertRaises(ValueError):
+                    ui.local_minute("2026-03-08 02:10")
+                a,b = ui.minute_range("2026-11-01 01:15","2026-11-01 01:15")
+                self.assertEqual(b-a,3660)
+        finally:
+            time.tzset()
+
+    def test_migration_and_retention(self):
+        import sqlite3
+        old = self.path.with_name("old.db")
+        with sqlite3.connect(old) as db:
+            db.execute("CREATE TABLE events(ts REAL,level TEXT,source TEXT,device TEXT,message TEXT)")
+            db.execute("INSERT INTO events VALUES(10,'Info','app','','old')")
+            db.execute("INSERT INTO events VALUES(?, 'Critical','kernel','','eth6 Link UP')",
+                       (time.time()-1,))
+        db.close()
+        db = c.database(old)
+        db.close()
+        db = c.database(old)
+        self.assertEqual(db.execute("SELECT kind FROM history").fetchall(), [("Link",)])
+        db.execute("DELETE FROM history")
+        db.execute("DELETE FROM events WHERE source='kernel'")
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT message,sender FROM events").fetchone(),("old",""))
+        mac = "02:00:00:00:00:01"
+        db.execute("INSERT INTO identities VALUES (?,?)",(mac,"Printer"))
+        packet = f"<13>wifi: {mac} 4-way handshake timeout".encode()
+        c.record_batch(db,[(*c.parse(packet, t),"192.0.2.1") for t in (12,16,80)])
+        c.record_batch(db,[(*c.parse(b"<10>kernel: eth6 (test) Link DOWN.",81),"192.0.2.1")])
+        c.log_entry(db,90,"Configuration","Changed printer settings")
+        with patch("dashboard.time.time",return_value=100):
+            self.assertEqual(len(list(ui.events(db,("printer","",100,False)))),3)
+        c.purge(db,c.KEEP+101)
+        self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(),(0,))
+        self.assertEqual(db.execute("SELECT kind,occurrences FROM history ORDER BY id").fetchall(),
+                         [("Incident",2),("Incident",1),("Link",1),("Configuration",1)])
+        self.assertEqual(db.execute("SELECT name FROM identities").fetchone(),("Printer",))

@@ -8,9 +8,14 @@ user=$(id -un)
 command -v ping >/dev/null
 router=${1:-192.168.50.1}
 gateway=${2:-}
+extra=("${@:3}")
 options="--router $router --port 5514"
 if [[ -n $gateway ]]; then options+=" --gateway $gateway"; fi
-/usr/bin/python3 -c 'import ipaddress,sys; [ipaddress.IPv4Address(x) for x in sys.argv[1:] if x]' "$router" "$gateway"
+for sender in "${extra[@]}"; do
+    [[ -n $sender ]] || exit 1
+    options+=" --sender $sender"
+done
+/usr/bin/python3 -c 'import ipaddress,sys; [ipaddress.IPv4Address(x) for x in sys.argv[1:] if x]' "$router" "$gateway" "${extra[@]}"
 id=io.github.StarryEyedWanderer.RouterLogger
 sudo install -d /opt/router-logger
 sudo install -m644 collector.py dashboard.py /opt/router-logger/
