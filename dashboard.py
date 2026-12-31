@@ -172,6 +172,7 @@ class Dashboard(Gtk.ApplicationWindow):
         self.level = select(["All levels", *LEVELS, "Unknown"])
         self.period = select(["Past hour", "24 hours", "7 days", "30 days"], 1)
         self.only = Gtk.ToggleButton(label="Connectivity only")
+        self.only.set_tooltip_text("Show sleep, resume, Wi-Fi, collector restarts and ping transitions")
         for widget, signal in [(self.search,"search-changed"), (self.level,"changed"),
                                (self.period,"changed"), (self.only,"toggled")]:
             toolbar.pack_start(widget, widget is self.search, True, 0)
@@ -269,7 +270,7 @@ class Dashboard(Gtk.ApplicationWindow):
             return
         self.status.set_text("●  Collecting" if beat and time.time()-beat[0]<10 else "Collector offline")
         self.summary.set_text("Last syslog   " + clock(beat[1] if beat else None) +
-                              "       •       Connectivity over 15 min     Green = reply     Red = missed     Gray = no data")
+                              "       •       Connectivity over 15 min     Green = reply     Red = missed     Amber = error     Gray = no data")
         self.samples = samples
         self.plot.set_from_pixbuf(self.timeline())
         self.model.clear()
@@ -359,7 +360,10 @@ class Dashboard(Gtk.ApplicationWindow):
         box = dialog.get_content_area()
         box.set_border_width(12)
         box.set_spacing(8)
-        box.add(Gtk.Label(label="Incidents and configuration changes are kept indefinitely.", xalign=0))
+        box.add(Gtk.Label(label="History is kept indefinitely. Gaps mean connectivity was unobserved.", xalign=0))
+        category = select(["All history", "Sleep and gaps", "Wi-Fi", "Collector",
+                           "Incidents and recoveries", "Link", "Configuration"])
+        box.add(category)
         model = Gtk.ListStore(str, str, str, str)
         tree = Gtk.TreeView(model=model)
         for i, title in enumerate(["Local time", "Type", "Count", "Summary"]):
@@ -373,11 +377,17 @@ class Dashboard(Gtk.ApplicationWindow):
         box.pack_start(scroll, True, True, 0)
         dialog.show_all()
         page = 0
+        category.connect("changed", lambda *_: dialog.response(4))
         while True:
             try:
                 with closing(reader()) as db:
-                    rows = db.execute("SELECT ts,kind,occurrences,summary,last FROM history "
-                                      "ORDER BY id DESC LIMIT 101 OFFSET ?", (page*100,)).fetchall()
+                    kinds = [(), ("Sleep","Resume","Gap"), ("Wi-Fi",), ("Collector",),
+                             ("Incident","Recovery"), ("Link",), ("Configuration",)][category.get_active()]
+                    sql = "SELECT ts,kind,occurrences,summary,last FROM history"
+                    if kinds:
+                        sql += " WHERE kind IN (" + ",".join("?" for _ in kinds) + ")"
+                    rows = db.execute(sql + " ORDER BY id DESC LIMIT 101 OFFSET ?",
+                                      (*kinds,page*100)).fetchall()
             except sqlite3.Error as exc:
                 self.report(str(exc))
                 break
@@ -390,7 +400,9 @@ class Dashboard(Gtk.ApplicationWindow):
             dialog.set_response_sensitive(2, page > 0)
             dialog.set_response_sensitive(3, len(rows)>100)
             action = dialog.run()
-            if action in (2,3):
+            if action == 4:
+                page = 0
+            elif action in (2,3):
                 page += 1 if action == 3 else -1
             elif action == 1:
                 edit = Gtk.Dialog(title="Add history entry", transient_for=dialog, modal=True)
@@ -412,6 +424,7 @@ class Dashboard(Gtk.ApplicationWindow):
                         with closing(sqlite3.connect(DB)) as db, db:
                             log_entry(db, time.time(), kind.get_active_text(), entry.get_text().strip())
                         page = 0
+                        category.set_active(0)
                     except sqlite3.Error as exc:
                         self.report(str(exc))
                 edit.destroy()

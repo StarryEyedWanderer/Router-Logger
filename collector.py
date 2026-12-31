@@ -28,6 +28,7 @@ def database(path):
         CREATE INDEX IF NOT EXISTS by_time ON events(ts);
         CREATE TABLE IF NOT EXISTS probes(
             ts INTEGER, target TEXT, latency REAL, PRIMARY KEY(ts,target)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS runtime(id INTEGER PRIMARY KEY, boot TEXT);
         CREATE TABLE IF NOT EXISTS heartbeat(id INTEGER PRIMARY KEY, ts REAL, last_packet REAL);
         CREATE TABLE IF NOT EXISTS identities(
             mac TEXT PRIMARY KEY, name TEXT NOT NULL);
@@ -116,14 +117,114 @@ def probe(host):
     return None if result.returncode == 1 else -1
 
 
-def condition(values):
+def monitor_event(db, ts, kind, message, warning=False, permanent=True):
+    db.execute("INSERT INTO events(ts,level,source,device,message) VALUES (?,?,?,?,?)",
+               (ts, "Warning" if warning else "Notice", "monitor", "", message))
+    if permanent:
+        log_entry(db, ts, kind, message)
+
+
+def condition(values, local=None):
+    router, gateway, cloudflare, google = values
+    if local and not any(v is not None and v >= 0 for v in values[2:]):
+        return local
     if -1 in values:
         return "Probe error"
-    if values[0] is None:
-        return "Router unreachable" if values[2:] == [None, None] else "Router ping missed"
-    if values[2:] == [None, None]:
+    if cloudflare is None and google is None:
+        if router is None:
+            return "Router unreachable" if gateway is None else "Mixed ping failures"
+        if gateway is None:
+            return "Possible ISP connectivity loss"
         return "External targets unreachable"
+    if router is None:
+        return "Router ping missed"
     return "Online"
+
+
+def network_state(routes=Path("/proc/net/route"), devices=Path("/sys/class/net")):
+    """Observe Wi-Fi carrier independently of the active IPv4 default route."""
+    links = {}
+    try:
+        interfaces = list(devices.iterdir())
+    except OSError:
+        interfaces = []
+    for path in interfaces:
+        if not ((path / "wireless").exists() or (path / "phy80211").exists()):
+            continue
+        try:
+            links[path.name] = (path / "carrier").read_text().strip() == "1"
+        except OSError:
+            try:
+                if (path / "operstate").read_text().strip() == "down":
+                    links[path.name] = False
+            except OSError:
+                pass
+    try:
+        rows = [line.split() for line in routes.read_text().splitlines()[1:]]
+        defaults = [(int(r[6]), r[0]) for r in rows if len(r) >= 8 and
+                    r[1] == r[7] == "00000000" and int(r[3], 16) & 1]
+    except (OSError, ValueError):
+        return links, None
+    return links, min(defaults)[1] if defaults else ""
+
+
+def startup(db, now, boot_id):
+    previous = db.execute("SELECT ts,last_packet FROM heartbeat WHERE id=1").fetchone()
+    prior = db.execute("SELECT boot FROM runtime WHERE id=1").fetchone()
+    if previous:
+        message = "Collector restarted"
+        if prior and prior[0] and boot_id and prior[0] != boot_id:
+            message += " after computer reboot"
+        gap = round(now-previous[0])
+        if gap > 2:
+            message += f" · {gap}s since last heartbeat · connectivity unknown during gap"
+        monitor_event(db, now, "Collector", message)
+    else:
+        monitor_event(db, now, "Collector", "Collector started")
+    db.execute("INSERT OR REPLACE INTO runtime VALUES (1,?)", (boot_id,))
+    last = previous[1] if previous else None
+    db.execute("INSERT OR REPLACE INTO heartbeat VALUES (1,?,?)", (now, last))
+    return last
+
+
+class Host:
+    def __init__(self):
+        self.previous = None
+        self.links = {}
+        self.route = None
+        self.local = None
+
+    def observe(self, db, now, boot, awake, links, route):
+        # Linux BOOTTIME includes suspend, MONOTONIC excludes it. Wall-clock
+        # changes alone must never turn into a suspension or an ISP incident.
+        reset = False
+        if self.previous:
+            old_boot, old_awake = self.previous
+            elapsed = boot - old_boot
+            slept = elapsed - (awake - old_awake)
+            if slept >= 1:
+                monitor_event(db, now-slept, "Sleep", "Computer suspended · estimated start")
+                monitor_event(db, now, "Resume",
+                              f"Computer resumed · {round(slept)}s asleep · connectivity unknown during sleep")
+                reset = True
+            elif elapsed > 25:
+                monitor_event(db, now, "Gap", f"Monitoring gap · {round(elapsed)}s · cause unknown", True)
+                reset = True
+        self.previous = boot, awake
+        for name, up in links.items():
+            if name in self.links and self.links[name] != up:
+                action = "reconnected" if up else "disconnected"
+                monitor_event(db, now, "Wi-Fi", f"Wi-Fi {action} · {name}", not up)
+        self.links.update(links)
+        if route:
+            self.route = route
+        old = self.local
+        self.local = None
+        if route == "":
+            self.local = "Local IPv4 route unavailable"
+        if route is not None and links.get(self.route) is False:
+            self.local = "Wi-Fi disconnected"
+        return reset or old != self.local
 
 
 class Monitor:
@@ -132,21 +233,34 @@ class Monitor:
         self.count = 0
         self.previous = 0
 
-    def record(self, db, ts, values):
+    def reset_checks(self):
+        # Keep the last confirmed state so that a later recovery is recorded.
+        self.pending = None
+        self.previous = self.count = 0
+
+    def record(self, db, ts, values, local=None):
         db.executemany("INSERT OR REPLACE INTO probes VALUES (?,?,?)",
                        [(ts, label, value) for label, value in zip(LABELS, values)])
-        if ts - self.previous > 25:
-            self.last = self.pending = None
+        if self.previous and ts - self.previous > 25:
+            self.reset_checks()
         self.previous = ts
-        state = condition(values)
+        state = condition(values, local)
         self.count = self.count + 1 if state == self.pending else 1
         self.pending = state
         if self.count >= 3 and state != self.last:
-            level = "Notice" if state == "Online" else "Warning"
-            db.execute("INSERT INTO events(ts,level,source,device,message) VALUES (?,?,?,?,?)",
-                       (ts, level, "monitor", "", state + " · three consecutive checks"))
-            if state != "Online" or self.last is not None:
-                log_entry(db, ts, "Recovery" if state == "Online" else "Incident", state)
+            detail = {
+                "Possible ISP connectivity loss": "router replied, gateway and both public targets missed",
+                "Router unreachable": "all four pings missed",
+                "External targets unreachable": "gateway replied, both public targets missed",
+                "Mixed ping failures": "gateway replied, router and public targets missed",
+            }.get(state)
+            message = state + " · three consecutive checks"
+            if detail:
+                message += " · " + detail
+            if state == "Online" and self.last:
+                message += " · recovered from " + self.last
+            monitor_event(db, ts, "Recovery" if state == "Online" else "Incident", message,
+                          warning=state != "Online", permanent=state != "Online" or self.last is not None)
             self.last = state
 
 
@@ -155,7 +269,13 @@ def collect(db, sock, router, targets, stop=lambda: False, extra=()):
     sock.settimeout(0.25)
     monitor = Monitor()
     batch = []
-    last_packet = None
+    host = Host()
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        boot_id = None
+    with db:
+        last_packet = startup(db, time.time(), boot_id)
     next_flush = next_check = next_cleanup = 0
     futures = []
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -168,23 +288,29 @@ def collect(db, sock, router, targets, stop=lambda: False, extra=()):
             except socket.timeout:
                 pass
             now = time.time()
-            if targets and not futures and now >= next_check:
-                started = int(now)
-                futures = [pool.submit(probe, target) for target in targets]
-                next_check = now + 5
-            if now < next_flush and len(batch) < 256:
+            boot = time.clock_gettime(time.CLOCK_BOOTTIME)
+            if boot < next_flush and len(batch) < 256:
                 continue
             with db:
-                if futures and all(f.done() for f in futures):
-                    monitor.record(db, started, [f.result() for f in futures])
+                if host.observe(db, now, boot, time.monotonic(), *network_state()):
+                    # Discard checks spanning a sleep or local link transition.
                     futures = []
+                    monitor.reset_checks()
+                    next_check = boot
+                if futures and all(f.done() for f in futures):
+                    monitor.record(db, started, [f.result() for f in futures], host.local)
+                    futures = []
+                if targets and not futures and boot >= next_check:
+                    started = int(now)
+                    futures = [pool.submit(probe, target) for target in targets]
+                    next_check = boot + 5
                 record_batch(db, batch)
                 db.execute("INSERT OR REPLACE INTO heartbeat VALUES (1,?,?)", (now,last_packet))
-                if now >= next_cleanup:
+                if boot >= next_cleanup:
                     purge(db, now)
-                    next_cleanup = now + 300
+                    next_cleanup = boot + 300
             batch.clear()
-            next_flush = now + 1
+            next_flush = boot + 1
 
 
 def main():

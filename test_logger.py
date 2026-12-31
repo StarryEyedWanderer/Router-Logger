@@ -29,7 +29,7 @@ class Tests(unittest.TestCase):
                     sender.sendto(data, sock.getsockname())
             deadline = time.monotonic()+1.5
             c.collect(self.db, sock, "127.0.0.1", [], lambda: time.monotonic()>deadline, extra=["127.0.0.3"])
-        self.assertEqual(self.db.execute("SELECT level,source,device FROM events").fetchall(),
+        self.assertEqual(self.db.execute("SELECT level,source,device FROM events WHERE sender!=''").fetchall(),
                          [("Info","lpr",""),("Notice","wifi","02:00:00:00:00:01")])
 
     def test_transition(self):
@@ -162,3 +162,86 @@ class Tests(unittest.TestCase):
             self.assertEqual(pdf.read_bytes(), b"%PDF-1.7")
             with gzip.open(second) as f:
                 self.assertEqual(f.read(), b"")
+
+    def test_sleep_reset_and_unknown_gap(self):
+        host = c.Host()
+        up = {"wlo1": True}
+        down = {"wlo1": False}
+        self.assertFalse(host.observe(self.db, 100, 100, 100, up, "wlo1"))
+        self.assertTrue(host.observe(self.db, 944, 944, 101, down, ""))
+        self.assertEqual(c.condition([-1]*4, host.local), "Wi-Fi disconnected")
+        self.assertTrue(host.observe(self.db, 949, 949, 106, up, "wlo1"))
+        self.assertTrue(host.observe(self.db, 989, 989, 146, up, "wlo1"))
+        self.assertFalse(host.observe(self.db, 5000, 990, 147, up, "wlo1"))
+        rows = self.db.execute("SELECT ts,kind,summary FROM history ORDER BY id").fetchall()
+        self.assertEqual([r[1] for r in rows],["Sleep","Resume","Wi-Fi","Wi-Fi","Gap"])
+        self.assertEqual(rows[0][0],101)
+        self.assertIn("843s",rows[1][2])
+        self.assertIn("reconnected",rows[3][2])
+        self.assertIn("cause unknown",rows[-1][2])
+        with patch("dashboard.time.time", return_value=1000):
+            self.assertEqual(len(list(ui.events(self.db, ("","",1000,True)))),5)
+        c.purge(self.db, c.KEEP+5001)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM history").fetchone()[0],5)
+
+    def test_start_and_reboot(self):
+        c.startup(self.db, 100, "boot-a")
+        self.db.execute("UPDATE heartbeat SET last_packet=99")
+        self.assertEqual(c.startup(self.db, 120, "boot-a"),99)
+        c.startup(self.db, 800, "boot-b")
+        msgs = [r[0] for r in self.db.execute("SELECT summary FROM history ORDER BY id")]
+        self.assertEqual(msgs[0],"Collector started")
+        self.assertIn("Collector restarted · 20s",msgs[1])
+        self.assertIn("computer reboot",msgs[2])
+
+    def test_local_evidence(self):
+        root = self.path.parent
+        wifi = root/"wlo1"
+        (wifi/"wireless").mkdir(parents=True)
+        (wifi/"carrier").write_text("0\n")
+        routes = root/"route"
+        routes.write_text("Header\neth0 00000000 00000000 0003 0 0 100 00000000\n")
+        links, route = c.network_state(routes,root)
+        self.assertEqual((links,route),({"wlo1":False},"eth0"))
+        host = c.Host()
+        host.observe(self.db,100,100,100,links,route)
+        self.assertIsNone(host.local)
+        routes.write_text("Header\n")
+        host.observe(self.db,101,101,101,*c.network_state(routes,root))
+        self.assertEqual(host.local,"Local IPv4 route unavailable")
+        self.assertEqual(c.network_state(root/"missing",root)[1],None)
+
+    def test_classification(self):
+        for values, expected in [
+            ([None]*4, "Router unreachable"),
+            ([1,None,None,None], "Possible ISP connectivity loss"),
+            ([1,2,None,None], "External targets unreachable"),
+            ([1,None,2,3], "Online"),
+            ([None,None,2,3], "Router ping missed"),
+            ([None,2,None,None], "Mixed ping failures"),
+            ([1,-1,None,None], "Probe error"),
+        ]:
+            self.assertEqual(c.condition(values),expected)
+        mon = c.Monitor()
+        for i in range(6):
+            mon.record(self.db,100+i*5,[1,None,None,None] if i<3 else [1,2,3,4])
+        rows = self.db.execute("SELECT kind,summary FROM history ORDER BY id").fetchall()
+        self.assertEqual([r[0] for r in rows],["Incident","Recovery"])
+        self.assertTrue(all("Possible ISP" in r[1] for r in rows))
+
+    def test_resume_cannot_complete_stale_outage(self):
+        mon = c.Monitor()
+        for ts in (100,105):
+            mon.record(self.db,ts,[1,None,None,None])
+        mon.reset_checks()
+        mon.record(self.db,110,[1,None,None,None])
+        self.assertFalse(self.db.execute("SELECT * FROM history").fetchall())
+        for ts in (115,120,125):
+            mon.record(self.db,ts,[-1]*4,"Wi-Fi disconnected")
+        mon.reset_checks()
+        for ts in (130,135,140):
+            mon.record(self.db,ts,[1,2,3,4])
+        msgs = [r[0] for r in self.db.execute("SELECT summary FROM history ORDER BY id")]
+        self.assertEqual(len(msgs),2)
+        self.assertIn("Wi-Fi disconnected",msgs[0])
+        self.assertIn("recovered from Wi-Fi disconnected",msgs[1])
