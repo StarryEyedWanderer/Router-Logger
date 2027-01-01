@@ -17,8 +17,11 @@ for sender in "${extra[@]}"; do
 done
 /usr/bin/python3 -c 'import ipaddress,sys; [ipaddress.IPv4Address(x) for x in sys.argv[1:] if x]' "$router" "$gateway" "${extra[@]}"
 id=io.github.StarryEyedWanderer.RouterLogger
-sudo install -d /opt/router-logger
-sudo install -m644 collector.py dashboard.py /opt/router-logger/
+sudo install -d /opt/router-logger /etc/router-logger
+for tool in curl iw tracepath; do
+    command -v "$tool" >/dev/null || echo "Optional tool unavailable: $tool"
+done
+sudo install -m644 collector.py dashboard.py diagnostics.py analysis_report.py /opt/router-logger/
 sudo install -Dm644 "$id.desktop" "/usr/share/applications/$id.desktop"
 sudo install -Dm644 icon.svg "/usr/share/icons/hicolor/scalable/apps/$id.svg"
 if command -v gtk-update-icon-cache >/dev/null; then sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor; fi

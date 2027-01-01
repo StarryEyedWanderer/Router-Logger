@@ -1,3 +1,5 @@
+import analysis_report as analysis
+import diagnostics
 from contextlib import closing
 import cairo
 import io
@@ -86,14 +88,19 @@ def export(folder, filters, bounds):
             scratch = Path(tmp.name)
         try:
             with gzip.open(scratch, "wt", encoding="utf8") as out:
+                scoring = analysis.Assessment(db)
                 for _, ts, level, source, device, msg, sender, name in events(db, filters, bounds=bounds):
                     out.write(json.dumps(dict(timestamp=ts, level=level, source=source,
                                               device=device, message=msg, sender=sender,
-                                              identity=name)) + "\n")
+                                              identity=name, assessed=scoring.score(ts,source,device,msg,level,sender))) + "\n")
                     counts[0] += 1
                 for ts, target, ms in db.execute(
                         "SELECT * FROM probes WHERE ts>=? AND ts<? ORDER BY ts,target", bounds):
                     out.write(json.dumps(dict(timestamp=ts, target=target, ms=ms)) + "\n")
+                    counts[1] += 1
+                for ts, name, data in db.execute(
+                        "SELECT * FROM metrics WHERE ts>=? AND ts<? ORDER BY ts,name",bounds):
+                    out.write(json.dumps(dict(timestamp=ts, diagnostic=name, values=json.loads(data))) + "\n")
                     counts[1] += 1
             # Claim the name exclusively, including when two exports race.
             number = 1
@@ -158,6 +165,9 @@ class Dashboard(Gtk.ApplicationWindow):
         history = Gtk.Button(label="History")
         history.connect("clicked", self.history)
         header.pack_end(history)
+        diagnostics_button = Gtk.Button(label="Diagnostics")
+        diagnostics_button.connect("clicked",self.diagnostics)
+        header.pack_end(diagnostics_button)
         self.status = Gtk.Label()
         header.pack_start(self.status)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
@@ -177,16 +187,16 @@ class Dashboard(Gtk.ApplicationWindow):
                                (self.period,"changed"), (self.only,"toggled")]:
             toolbar.pack_start(widget, widget is self.search, True, 0)
             widget.connect(signal, self.reset)
-        self.model = Gtk.ListStore(*([str]*6))
+        self.model = Gtk.ListStore(*([str]*7))
         tree = Gtk.TreeView(model=self.model, enable_search=False)
         for index, (title, width) in enumerate(zip(
-                ["Local time","Level","Sender","Source","Device","Message"], [132,80,120,105,165,280])):
+                ["Local time","Raw","Assessed","Sender","Source","Device","Message"], [132,80,90,120,105,165,250])):
             cell = Gtk.CellRendererText(ellipsize=3, ypad=6)
             column = Gtk.TreeViewColumn(title, cell, text=index)
             column.set_resizable(True)
             column.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
             column.set_fixed_width(width)
-            column.set_expand(index == 5)
+            column.set_expand(index == 6)
             tree.append_column(column)
         scroll = Gtk.ScrolledWindow()
         scroll.add(tree)
@@ -220,7 +230,7 @@ class Dashboard(Gtk.ApplicationWindow):
     def details(self, selection):
         model, row = selection.get_selected()
         if row is not None:
-            self.detail.set_text(model[row][5][:2000])
+            self.detail.set_text(model[row][6][:2000])
 
     def pause_changed(self, *_):
         if not self.pause.get_active():
@@ -256,7 +266,9 @@ class Dashboard(Gtk.ApplicationWindow):
                     beat = db.execute("SELECT ts,last_packet FROM heartbeat").fetchone()
                     samples = db.execute("SELECT * FROM probes WHERE ts>? ORDER BY ts",
                                          (time.time()-900,)).fetchall()
-                    rows = events(db, filters, before).fetchmany(201)
+                    scoring = analysis.Assessment(db)
+                    rows = [(*r,scoring.score(r[1],r[3],r[4],r[5],r[2],r[6]))
+                            for r in events(db, filters, before).fetchmany(201)]
                 GLib.idle_add(self.display, version, beat, samples, rows, "")
             except sqlite3.Error as exc:
                 GLib.idle_add(self.display, version, None, [], [], str(exc))
@@ -274,8 +286,8 @@ class Dashboard(Gtk.ApplicationWindow):
         self.samples = samples
         self.plot.set_from_pixbuf(self.timeline())
         self.model.clear()
-        for _, ts, level, source, device, msg, sender, name in rows[:200]:
-            self.model.append([clock(ts),level,sender or "—",source,name or device,msg])
+        for _, ts, level, source, device, msg, sender, name, rating in rows[:200]:
+            self.model.append([clock(ts),level,rating,sender or "—",source,name or device,msg])
         self.last_row = (rows[199][1], rows[199][0]) if len(rows)>200 else None
         self.older.set_sensitive(bool(self.last_row))
         self.newer.set_sensitive(bool(self.pages))
@@ -354,6 +366,86 @@ class Dashboard(Gtk.ApplicationWindow):
                 error.set_text(str(exc))
         dialog.destroy()
 
+    def diagnostics(self, button):
+        dialog = Gtk.Dialog(title="Diagnostics", transient_for=self, modal=True)
+        dialog.set_default_size(920,620)
+        dialog.add_buttons("Path and MTU", 1, "Refresh", 2, "Save ISP report…", 3,
+                           "Close", Gtk.ResponseType.CLOSE)
+        box = dialog.get_content_area()
+        box.set_border_width(14)
+        box.set_spacing(10)
+        period = select(["Past hour","24 hours","7 days","30 days"], self.period.get_active())
+        box.add(period)
+        note = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        box.add(note)
+        view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                            wrap_mode=Gtk.WrapMode.WORD_CHAR, pixels_below_lines=3)
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(view)
+        box.pack_start(scroll,True,True,0)
+        dialog.show_all()
+        bounds = None
+
+        def display(text, status):
+            if dialog.get_visible():
+                view.get_buffer().set_text(text)
+                note.set_text(status)
+                period.set_sensitive(True)
+                for action in (1,2,3):
+                    dialog.set_response_sensitive(action, True)
+            return False
+
+        def load(action=2, folder=None):
+            nonlocal bounds
+            if action == 2:
+                now = int(time.time())+1
+                bounds = now-(3600,86400,604800,KEEP)[period.get_active()],now
+            period.set_sensitive(False)
+            for key in (1,2,3):
+                dialog.set_response_sensitive(key, False)
+            note.set_text("Checking the path to 1.1.1.1…" if action==1 else "Reading observations…")
+
+            def work():
+                try:
+                    status = "All observations in this period. Event filters do not apply."
+                    if action==1:
+                        data = diagnostics.safe(diagnostics.path_test)
+                        text = data.get("Path and MTU",data.get("status","Unavailable"))
+                        status = "Manual IPv4 tracepath · pmtu is the estimated path MTU. Silent hops may filter probes."
+                    else:
+                        with closing(reader()) as db:
+                            db.execute("BEGIN")
+                            text = analysis.report(db,*bounds,private=action!=3)
+                        if action==3:
+                            with tempfile.NamedTemporaryFile(mode="w",encoding="utf8",dir=folder,
+                                    prefix="router-isp-"+time.strftime("%Y%m%d-%H%M")+"-",
+                                    suffix=".txt",delete=False) as report:
+                                report.write(text+"\n")
+                            status = "Saved locally · "+report.name
+                    GLib.idle_add(display,text,status)
+                except Exception as exc:
+                    GLib.idle_add(display,str(exc),"Unable to complete request")
+            threading.Thread(target=work,daemon=True).start()
+
+        period.connect("changed",lambda *_:load())
+        load()
+        while True:
+            action = dialog.run()
+            if action==3:
+                chooser = Gtk.FileChooserDialog(title="Save ISP report in folder", transient_for=dialog,
+                                                action=Gtk.FileChooserAction.SELECT_FOLDER)
+                chooser.add_buttons("Cancel",Gtk.ResponseType.CANCEL,"Save",Gtk.ResponseType.OK)
+                folder = chooser.get_filename() if chooser.run()==Gtk.ResponseType.OK else None
+                chooser.destroy()
+                if folder:
+                    load(3,folder)
+            elif action in (1,2):
+                load(action)
+            else:
+                break
+        dialog.destroy()
+
+
     def history(self, *_):
         dialog = Gtk.Dialog(title="History", transient_for=self, modal=True)
         dialog.add_buttons("Add entry…", 1, "Newer", 2, "Older", 3, "Close", Gtk.ResponseType.CLOSE)
@@ -362,7 +454,7 @@ class Dashboard(Gtk.ApplicationWindow):
         box.set_spacing(8)
         box.add(Gtk.Label(label="History is kept indefinitely. Gaps mean connectivity was unobserved.", xalign=0))
         category = select(["All history", "Sleep and gaps", "Wi-Fi", "Collector",
-                           "Incidents and recoveries", "Link", "Configuration"])
+                           "Incidents and recoveries", "Link", "Configuration","Hourly","Diagnostics"])
         box.add(category)
         model = Gtk.ListStore(str, str, str, str)
         tree = Gtk.TreeView(model=model)
@@ -382,7 +474,7 @@ class Dashboard(Gtk.ApplicationWindow):
             try:
                 with closing(reader()) as db:
                     kinds = [(), ("Sleep","Resume","Gap"), ("Wi-Fi",), ("Collector",),
-                             ("Incident","Recovery"), ("Link",), ("Configuration",)][category.get_active()]
+                             ("Incident","Recovery"), ("Link",), ("Configuration",),("Hourly",),("Diagnostic",)][category.get_active()]
                     sql = "SELECT ts,kind,occurrences,summary,last FROM history"
                     if kinds:
                         sql += " WHERE kind IN (" + ",".join("?" for _ in kinds) + ")"
@@ -538,7 +630,7 @@ class Dashboard(Gtk.ApplicationWindow):
             row.pack_start(entry, True, True, 0)
             fields.append(entry)
             box.add(row)
-        box.add(Gtk.Label(label="Includes filtered events and all connectivity checks in this range.\n"
+        box.add(Gtk.Label(label="Includes filtered events, all probes and diagnostics (may include public IP and BSSID).\n"
                           "Only stored samples are available (30-day retention).", xalign=0))
         error = Gtk.Label(xalign=0, wrap=True)
         box.add(error)

@@ -9,13 +9,14 @@ StateDirectory=router-logger
 StateDirectoryMode=0700
 UMask=0077
 EnvironmentFile=/etc/router-logger.conf
+EnvironmentFile=-/etc/router-logger/diagnostics.conf
 ExecStart=/usr/bin/python3 -B /opt/router-logger/collector.py $OPTIONS
 Restart=always
 RestartSec=5
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

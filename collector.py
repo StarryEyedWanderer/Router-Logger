@@ -1,4 +1,6 @@
 """UDP syslog and optional reachability checks. No command or HTTP interface."""
+import diagnostics
+import analysis_report as analysis
 import argparse
 import concurrent.futures
 import ipaddress
@@ -28,6 +30,9 @@ def database(path):
         CREATE INDEX IF NOT EXISTS by_time ON events(ts);
         CREATE TABLE IF NOT EXISTS probes(
             ts INTEGER, target TEXT, latency REAL, PRIMARY KEY(ts,target)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS metrics(
+            ts INTEGER, name TEXT, data TEXT, PRIMARY KEY(ts,name)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS metric_time ON metrics(name,ts);
         CREATE TABLE IF NOT EXISTS runtime(id INTEGER PRIMARY KEY, boot TEXT);
         CREATE TABLE IF NOT EXISTS heartbeat(id INTEGER PRIMARY KEY, ts REAL, last_packet REAL);
         CREATE TABLE IF NOT EXISTS identities(
@@ -35,6 +40,7 @@ def database(path):
         CREATE TABLE IF NOT EXISTS history(
             id INTEGER PRIMARY KEY, ts REAL, kind TEXT, summary TEXT,
             last REAL, occurrences INTEGER DEFAULT 1, topic TEXT);
+        CREATE INDEX IF NOT EXISTS history_time ON history(kind,ts);
         CREATE INDEX IF NOT EXISTS by_topic ON history(topic,last);
     """)
     if "sender" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
@@ -54,7 +60,7 @@ def database(path):
 
 
 def purge(db, now):
-    for table in ("events", "probes"):
+    for table in ("events", "probes", "metrics"):
         db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - KEEP,))
     db.execute("UPDATE heartbeat SET last_packet=NULL WHERE last_packet < ?", (now-KEEP,))
 
@@ -91,7 +97,10 @@ def summarize(db, row):
             log_entry(db, ts, "Incident", state)
         return
     sender = sender or "Router"
-    if device and "4-way handshake timeout" in msg.lower():
+    kind = analysis.category(source,msg)
+    if kind in ("group key failure","steering unanswered","possible process crash","channel change"):
+        summary = f"{sender} · {device or source} · {kind}"
+    elif device and "4-way handshake timeout" in msg.lower():
         summary = f"{sender} · {device} · Wi-Fi handshake timeout"
     elif source == "kernel" and (match := LINK.search(msg)):
         summary = f"{sender} · {match[1]} link {match[2].lower()}"
@@ -109,8 +118,11 @@ def summarize(db, row):
 
 
 def probe(host):
-    result = subprocess.run(["ping", "-n", "-c", "1", "-W", "2", host],
-                            capture_output=True, env={**os.environ, "LC_ALL": "C"})
+    try:
+        result = subprocess.run(["ping", "-n", "-c", "1", "-W", "2", host], timeout=4,
+                                capture_output=True, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired):
+        return -1
     ms = re.search(rb"time[=<]([\d.]+)", result.stdout)
     if result.returncode == 0 and ms:
         return float(ms[1])
@@ -229,12 +241,14 @@ class Host:
 
 class Monitor:
     def __init__(self):
+        self.outage = None
         self.last = self.pending = None
         self.count = 0
         self.previous = 0
 
     def reset_checks(self):
         # Keep the last confirmed state so that a later recovery is recorded.
+        self.outage = None
         self.pending = None
         self.previous = self.count = 0
 
@@ -246,6 +260,8 @@ class Monitor:
         self.previous = ts
         state = condition(values, local)
         self.count = self.count + 1 if state == self.pending else 1
+        if self.count == 1:
+            self.since = ts
         self.pending = state
         if self.count >= 3 and state != self.last:
             detail = {
@@ -259,6 +275,13 @@ class Monitor:
                 message += " · " + detail
             if state == "Online" and self.last:
                 message += " · recovered from " + self.last
+                if self.outage is not None:
+                    message += f" · ~{self.since-self.outage}s to sustained recovery"
+                self.outage = None
+            elif state != "Online":
+                if self.outage is None:
+                    self.outage = self.since
+                message += f" · first observed {time.strftime('%H:%M:%S',time.localtime(self.since))}"
             monitor_event(db, ts, "Recovery" if state == "Online" else "Incident", message,
                           warning=state != "Online", permanent=state != "Online" or self.last is not None)
             self.last = state
@@ -278,7 +301,10 @@ def collect(db, sock, router, targets, stop=lambda: False, extra=()):
         last_packet = startup(db, time.time(), boot_id)
     next_flush = next_check = next_cleanup = 0
     futures = []
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    hour = None
+    with (concurrent.futures.ThreadPoolExecutor(4) as pool,
+          concurrent.futures.ThreadPoolExecutor(8) as background):
+        scheduler = diagnostics.Scheduler(background,router) if targets else None
         while not stop():
             try:
                 data, addr = sock.recvfrom(65535)
@@ -292,7 +318,11 @@ def collect(db, sock, router, targets, stop=lambda: False, extra=()):
             if boot < next_flush and len(batch) < 256:
                 continue
             with db:
-                if host.observe(db, now, boot, time.monotonic(), *network_state()):
+                links, route = network_state()
+                reset = host.observe(db, now, boot, time.monotonic(), links, route)
+                if scheduler:
+                    scheduler.tick(db,now,boot,links,route,reset)
+                if reset:
                     # Discard checks spanning a sleep or local link transition.
                     futures = []
                     monitor.reset_checks()
@@ -305,6 +335,13 @@ def collect(db, sock, router, targets, stop=lambda: False, extra=()):
                     futures = [pool.submit(probe, target) for target in targets]
                     next_check = boot + 5
                 record_batch(db, batch)
+                boundary = int(now-12)//3600*3600
+                if targets and boundary != hour:
+                    hour = boundary
+                    if not db.execute("SELECT 1 FROM history WHERE topic='hour' AND ts=?", (hour,)).fetchone():
+                        summary = analysis.hourly(db,hour)
+                        if summary:
+                            log_entry(db,hour,"Hourly",summary,"hour")
                 db.execute("INSERT OR REPLACE INTO heartbeat VALUES (1,?,?)", (now,last_packet))
                 if boot >= next_cleanup:
                     purge(db, now)
